@@ -13,6 +13,92 @@ world_points_dict = {
 }
 ids_tablero = [20, 21, 22, 23]
 
+def compute_homography_dlt(pts_src, pts_dst):
+    N = pts_src.shape[0]
+
+    mean_src = np.mean(pts_src, axis=0)
+    scale_src = np.sqrt(2) / np.mean(np.linalg.norm(pts_src - mean_src, axis=1))
+    T_src = np.array([[scale_src, 0, -scale_src * mean_src[0]],
+                      [0, scale_src, -scale_src * mean_src[1]],
+                      [0, 0, 1]])
+
+    pts_src_norm = (T_src @ np.column_stack((pts_src, np.ones(N))).T).T[:, :2]
+
+    mean_dst = np.mean(pts_dst, axis=0)
+    scale_dst = np.sqrt(2) / np.mean(np.linalg.norm(pts_dst - mean_dst, axis=1))
+    T_dst = np.array([[scale_dst, 0, -scale_dst * mean_dst[0]],
+                      [0, scale_dst, -scale_dst * mean_dst[1]],
+                      [0, 0, 1]])
+
+    pts_dst_norm = (T_dst @ np.column_stack((pts_dst, np.ones(N))).T).T[:, :2]
+
+    A = []
+    for i in range(N):
+        x, y = pts_src_norm[i]
+        u, v = pts_dst_norm[i]
+        A.append([-x, -y, -1, 0, 0, 0, x*u, y*u, u])
+        A.append([0, 0, 0, -x, -y, -1, x*v, y*v, v])
+
+    _, _, Vh = np.linalg.svd(np.array(A))
+    H_norm = Vh[-1].reshape(3, 3)
+
+    H = np.linalg.inv(T_dst) @ H_norm @ T_src
+    return H / H[2, 2]
+
+def calibracion_zhang_simplificada_numpy(puntos_objeto, puntos_imagen, ancho, alto):
+    print("\n--- Calculando Matriz K (Modelo Lineal Estable) ---")
+
+    cx = ancho / 2.0
+    cy = alto / 2.0
+
+    A = []
+    b = []
+
+    for obj_pts, img_pts in zip(puntos_objeto, puntos_imagen):
+        pts_src_2d = obj_pts[:, :2]
+        H = compute_homography_dlt(pts_src_2d, img_pts)
+
+        h1 = H[:, 0]
+        h2 = H[:, 1]
+
+        x1, y1, w1 = h1
+        x2, y2, w2 = h2
+
+        x1_p = x1 - cx * w1
+        y1_p = y1 - cy * w1
+        x2_p = x2 - cx * w2
+        y2_p = y2 - cy * w2
+
+        A.append([x1_p * x2_p, y1_p * y2_p])
+        b.append(-w1 * w2)
+
+        A.append([x1_p**2 - x2_p**2, y1_p**2 - y2_p**2])
+        b.append(w2**2 - w1**2)
+
+    A = np.array(A)
+    b = np.array(b)
+
+    res, _, _, _ = np.linalg.lstsq(A, b, rcond=None)
+    X, Y = res[0], res[1]
+
+    if X <= 0 or Y <= 0:
+        print("\n[!] Advertencia: Perspectiva insuficiente en las fotos. Forzando fx = fy...")
+        A_1d = (A[:, 0] + A[:, 1]).reshape(-1, 1)
+        res_1d, _, _, _ = np.linalg.lstsq(A_1d, b, rcond=None)
+        X = res_1d[0][0]
+        Y = X
+
+    fx = np.sqrt(1.0 / X)
+    fy = np.sqrt(1.0 / Y)
+
+    K = np.array([
+        [fx,  0.0, cx],
+        [0.0, fy,  cy],
+        [0.0, 0.0, 1.0]
+    ])
+
+    return K
+
 world_points_3d = {}
 for aruco_id, pts in world_points_dict.items():
     pts_3d = np.zeros((4, 3), dtype=np.float32)
@@ -20,53 +106,54 @@ for aruco_id, pts in world_points_dict.items():
     world_points_3d[aruco_id] = pts_3d
 
 def calibrar():
-    print("Procesando...")
-    
+    print("Procesando fotos...")
+
     diccionario_aruco = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
     parametros_aruco = cv2.aruco.DetectorParameters()
     detector = cv2.aruco.ArucoDetector(diccionario_aruco, parametros_aruco)
 
-    puntos_objeto = [] 
-    puntos_imagen = [] 
+    puntos_objeto = []
+    puntos_imagen = []
 
     ruta_script = os.path.dirname(os.path.abspath(__file__))
     ruta_busqueda = os.path.join(ruta_script, CARPETA_FOTOS, "*.*")
     archivos = glob.glob(ruta_busqueda)
     archivos_validos = [f for f in archivos if f.lower().endswith(('.jpg', '.jpeg', '.png'))]
-    
+
     if not archivos_validos:
-        print(f"Error: {CARPETA_FOTOS}")
+        print(f"Error: No se encontraron fotos en {CARPETA_FOTOS}")
         return
 
     shape_imagen = None
+    fotos_validas = 0
 
     for fname in archivos_validos:
         img = cv2.imread(fname)
-        if img is None:
-            continue
-            
+        if img is None: continue
+
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         if shape_imagen is None:
-            shape_imagen = gray.shape[::-1]
+            shape_imagen = (img.shape[0], img.shape[1])
 
         esquinas, ids, _ = detector.detectMarkers(gray)
 
         if ids is not None:
             ids_flat = ids.flatten()
             encontrados = [aruco_id for aruco_id in ids_tablero if aruco_id in ids_flat]
-            
+
             if len(encontrados) == 4:
                 img_obj_pts = []
                 img_img_pts = []
-                
+
                 for i, aruco_id in enumerate(ids_flat):
                     if aruco_id in ids_tablero:
                         img_img_pts.extend(esquinas[i][0])
                         img_obj_pts.extend(world_points_3d[aruco_id])
-                        
+
                 puntos_objeto.append(np.array(img_obj_pts, dtype=np.float32))
                 puntos_imagen.append(np.array(img_img_pts, dtype=np.float32))
-                
+                fotos_validas += 1
+
                 cv2.aruco.drawDetectedMarkers(img, esquinas, ids)
                 texto_estado = "OK"
                 color_texto = (0, 255, 0)
@@ -77,29 +164,19 @@ def calibrar():
             texto_estado = "NINGUNO"
             color_texto = (0, 0, 255)
 
-        alto, ancho = img.shape[:2]
-        max_dim = 800.0
-        escala = max_dim / max(alto, ancho)
-        if escala < 1.0:
-            img_mostrar = cv2.resize(img, (int(ancho * escala), int(alto * escala)))
-        else:
-            img_mostrar = img
-            
-        cv2.putText(img_mostrar, f"{texto_estado} - {os.path.basename(fname)}", (20, 40), 
-                    cv2.FONT_HERSHEY_SIMPLEX, 1, color_texto, 2)
-        cv2.imshow('Calibracion (Detectado)', img_mostrar)
-        cv2.waitKey(500)
-
-    cv2.destroyAllWindows()
-
-    if len(puntos_objeto) == 0:
+    if fotos_validas < 3:
+        print(f"\nERROR: Se necesitan al menos 3 fotos válidas para calibrar. (Detectadas: {fotos_validas})")
         return
 
-    ret, mtx, dist, rvecs, tvecs = cv2.calibrateCamera(puntos_objeto, puntos_imagen, shape_imagen, None, None)
+    ancho_img = shape_imagen[1]
+    alto_img = shape_imagen[0]
 
-    print(mtx)
-    print(dist)
-    print(ret)
+    K_matrix_final = calibracion_zhang_simplificada_numpy(puntos_objeto, puntos_imagen, ancho_img, alto_img)
+
+    print("\n¡CALIBRACIÓN FINALIZADA CON ÉXITO!")
+    print(f"Fotos procesadas correctamente: {fotos_validas}")
+    print("La Matriz Intrínseca (K) calculada con puro Numpy es:\n")
+    print(K_matrix_final)
 
 if __name__ == "__main__":
     calibrar()
