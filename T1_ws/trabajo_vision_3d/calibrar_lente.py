@@ -3,8 +3,10 @@ import numpy as np
 import os
 import glob
 
+# --- CONFIGURACIÓN Y DATOS DEL TABLERO ---
 CARPETA_FOTOS = "../fotos_k/"
 
+# Definimos dónde están los marcadores ArUco en el mundo real (mm)
 world_points_dict = {
     20: np.array([[550, 550], [650, 550], [650, 650], [550, 650]], dtype=np.float32),
     21: np.array([[2350, 550], [2450, 550], [2450, 650], [2350, 650]], dtype=np.float32),
@@ -13,6 +15,8 @@ world_points_dict = {
 }
 ids_tablero = [20, 21, 22, 23]
 
+# --- FUNCIÓN MATEMÁTICA: DLT ---
+# Calcula la relación (Homografía) entre el tablero real y la foto
 def compute_homography_dlt(pts_src, pts_dst):
     N = pts_src.shape[0]
 
@@ -45,6 +49,8 @@ def compute_homography_dlt(pts_src, pts_dst):
     H = np.linalg.inv(T_dst) @ H_norm @ T_src
     return H / H[2, 2]
 
+# --- FUNCIÓN MATEMÁTICA: MÉTODO DE ZHANG ---
+# Extrae la matriz K (focales y centro) a partir de las homografías
 def calibracion_zhang_simplificada_numpy(puntos_objeto, puntos_imagen, ancho, alto):
     print("\n--- Calculando Matriz K (Modelo Lineal Estable) ---")
 
@@ -99,12 +105,14 @@ def calibracion_zhang_simplificada_numpy(puntos_objeto, puntos_imagen, ancho, al
 
     return K
 
+# Preparamos los puntos del mundo en formato 3D (Z=0 para el suelo)
 world_points_3d = {}
 for aruco_id, pts in world_points_dict.items():
     pts_3d = np.zeros((4, 3), dtype=np.float32)
     pts_3d[:, :2] = pts
     world_points_3d[aruco_id] = pts_3d
 
+# --- PROCESO PRINCIPAL DE CALIBRACIÓN ---
 def calibrar():
     print("Procesando fotos...")
 
@@ -127,6 +135,7 @@ def calibrar():
     shape_imagen = None
     fotos_validas = 0
 
+    # Buscamos y recorremos todas las fotos de la carpeta
     for fname in archivos_validos:
         img = cv2.imread(fname)
         if img is None: continue
@@ -137,6 +146,7 @@ def calibrar():
 
         esquinas, ids, _ = detector.detectMarkers(gray)
 
+        # Si detectamos los 4 marcadores, guardamos los puntos para calibrar
         if ids is not None:
             ids_flat = ids.flatten()
             encontrados = [aruco_id for aruco_id in ids_tablero if aruco_id in ids_flat]
@@ -171,6 +181,7 @@ def calibrar():
     ancho_img = shape_imagen[1]
     alto_img = shape_imagen[0]
 
+    # Con todos los puntos recogidos, calculamos la matriz K final
     K_matrix_final = calibracion_zhang_simplificada_numpy(puntos_objeto, puntos_imagen, ancho_img, alto_img)
 
     print("\n¡CALIBRACIÓN FINALIZADA CON ÉXITO!")
